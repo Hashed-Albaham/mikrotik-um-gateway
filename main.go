@@ -1,9 +1,3 @@
-// خدمة صغيرة تعمل عند الطلب فقط: تقرأ بيانات الكرت من بوابة User Manager في
-// MikroTik RouterOS v7 وتعيد الرصيد المتبقي والوقت والصلاحية بصيغة JSON.
-//
-// لا حلقات خلفية ولا ذاكرة مؤقتة: كل طلب يفتح جلسة خاصة به، يقرأ البيانات في
-// طلبين متوازيين، يحسب المتبقي، ثم يغلق الجلسة بعد مدة قصيرة قابلة للضبط.
-// كل الإعدادات تُقرأ من متغيرات البيئة: العنوان، البروتوكول، البورت، المنفذ.
 package main
 
 import (
@@ -16,21 +10,19 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-// ---------------------------------------------------------------------------
-// الإعدادات
-// ---------------------------------------------------------------------------
-
 type config struct {
-	portalURL   string        // عنوان بوابة اليوزر منجر
-	listenAddr  string        // منفذ الخدمة المحلية
-	logoutDelay time.Duration // التأخير قبل إغلاق جلسة البوابة
-	timeout     time.Duration // مهلة تسجيل الدخول والقراءة
+	portalURL   string
+	listenAddr  string
+	logoutDelay time.Duration
+	timeout     time.Duration
+	unitBase    int64
 }
 
 var cfg = loadConfig()
@@ -50,8 +42,19 @@ func envSeconds(key, fallback string) time.Duration {
 	return time.Duration(number) * time.Second
 }
 
+func envUnitBase(key string, fallback int64) int64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	switch raw {
+	case "1000":
+		return 1000
+	case "1024":
+		return 1024
+	default:
+		return fallback
+	}
+}
+
 func loadConfig() config {
-	// العنوان: إما UM_TARGET_URL كاملاً، أو UM_PROTO + UM_HOST + UM_PORT.
 	target := strings.TrimSpace(os.Getenv("UM_TARGET_URL"))
 	if target == "" {
 		target = fmt.Sprintf("%s://%s:%s",
@@ -63,7 +66,6 @@ func loadConfig() config {
 		target = "http://" + target
 	}
 
-	// منفذ الخدمة: LISTEN_ADDR أولاً، ثم PORT.
 	listen := env("LISTEN_ADDR", "")
 	if listen == "" {
 		listen = ":" + env("PORT", "8080")
@@ -74,12 +76,9 @@ func loadConfig() config {
 		listenAddr:  listen,
 		logoutDelay: envSeconds("LOGOUT_DELAY_SECONDS", "60"),
 		timeout:     envSeconds("REQUEST_TIMEOUT_SECONDS", "8"),
+		unitBase:    envUnitBase("UM_UNIT_BASE", 1000),
 	}
 }
-
-// ---------------------------------------------------------------------------
-// أشكال الاستجابة: ما يخرج للعميل، وما يصل من البوابة.
-// ---------------------------------------------------------------------------
 
 type statusResponse struct {
 	Success           bool   `json:"success"`
@@ -99,7 +98,6 @@ type statusResponse struct {
 	Error             string `json:"error,omitempty"`
 }
 
-// GET /um/api/getUser
 type accountResponse struct {
 	Success bool `json:"success"`
 	Data    struct {
@@ -118,17 +116,12 @@ type profileEntry struct {
 	ExpAfter string          `json:"expAfter"`
 }
 
-// GET /um/api/getUserProfiles
 type profilesResponse struct {
 	Success bool `json:"success"`
 	Data    struct {
 		Profiles []profileEntry `json:"profiles"`
 	} `json:"data"`
 }
-
-// ---------------------------------------------------------------------------
-// المعالج: دخول، قراءتان متوازيتان، حساب، ثم إغلاق مؤجل.
-// ---------------------------------------------------------------------------
 
 func handleStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -160,7 +153,6 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// قراءتان متوازيتان: بيانات الكرت، والبروفايلات المرتبطة به.
 	var (
 		account    accountResponse
 		profiles   profilesResponse
@@ -174,12 +166,10 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 	}()
 	go func() {
 		defer wg.Done()
-		// فشل قراءة البروفايلات لا يُفشل الطلب: يُعاد ما توفر من بيانات.
 		_ = getJSON(client, "/um/api/getUserProfiles", &profiles)
 	}()
 	wg.Wait()
 
-	// إغلاق الاتصالات الخاملة فوراً حتى لا تبقى مفتوحة أثناء التأخير قبل الخروج.
 	client.CloseIdleConnections()
 	scheduleLogout(client, user)
 
@@ -196,7 +186,6 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 	log.Printf("%s: المتبقي %s / %s", response.MaskedUsername, response.DataLeft, response.TimeLeft)
 }
 
-// أول قيمة موجودة من المرجع المطلوب، في الرابط أو في جسم الطلب.
 func firstValue(r *http.Request, keys ...string) string {
 	if err := r.ParseForm(); err != nil {
 		return ""
@@ -208,10 +197,6 @@ func firstValue(r *http.Request, keys ...string) string {
 	}
 	return ""
 }
-
-// ---------------------------------------------------------------------------
-// التعامل مع البوابة
-// ---------------------------------------------------------------------------
 
 func newPortalClient() (*http.Client, error) {
 	jar, err := cookiejar.New(nil)
@@ -226,15 +211,13 @@ func newPortalClient() (*http.Client, error) {
 			MaxIdleConns:        2,
 			MaxIdleConnsPerHost: 2,
 			DisableCompression:  true,
-			// بوابة الراوتر عادةً بشهادة موقعة ذاتياً؛ UM_INSECURE_SKIP_VERIFY=false لإلزام التحقق.
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: !verify}, //nolint:gosec
+			TLSClientConfig:     &tls.Config{InsecureSkipVerify: !verify}, //nolint:gosec
 		},
 	}, nil
 }
 
 func portalURL(path string) string { return cfg.portalURL + path }
 
-// تسجيل الدخول يُرسل بصيغة نموذج كما تتوقع البوابة.
 func login(client *http.Client, user, password string) error {
 	form := url.Values{"username": {user}, "password": {password}}
 	response, err := client.PostForm(portalURL("/um/api/login"), form)
@@ -270,7 +253,6 @@ func getJSON(client *http.Client, path string, target any) error {
 	return json.NewDecoder(response.Body).Decode(target)
 }
 
-// إغلاق الجلسة بعد مدة قصيرة، بمؤقت واحد فقط لكل طلب.
 func scheduleLogout(client *http.Client, user string) {
 	if cfg.logoutDelay <= 0 {
 		return
@@ -290,13 +272,9 @@ func scheduleLogout(client *http.Client, user string) {
 	})
 }
 
-// ---------------------------------------------------------------------------
-// الحساب
-// ---------------------------------------------------------------------------
-
 func buildResponse(user string, account accountResponse, profiles profilesResponse) statusResponse {
-	download := parseSize(account.Data.Download)
-	upload := parseSize(account.Data.Upload)
+	download := parseSize(account.Data.Download, cfg.unitBase)
+	upload := parseSize(account.Data.Upload, cfg.unitBase)
 	uptime := parseSpan(account.Data.Uptime)
 
 	response := statusResponse{
@@ -310,7 +288,6 @@ func buildResponse(user string, account accountResponse, profiles profilesRespon
 		SharedUsers:    account.Data.SharedUsers,
 	}
 
-	// يُفضَّل أول بروفايل غير منتهٍ، لأن الكرت قد يحمل أكثر من بروفايل.
 	profile, expired := selectProfile(profiles.Data.Profiles)
 	response.ProfileName = profile.Name
 	switch {
@@ -320,14 +297,14 @@ func buildResponse(user string, account accountResponse, profiles profilesRespon
 		response.ProfileState = "نشط"
 	}
 
-	dataLimit, dataUnlimited, timeLimit, timeUnlimited := parsePlan(profile.Name)
+	dataLimit, dataUnlimited, timeLimit, timeUnlimited := parsePlan(profile.Name, cfg.unitBase)
 
 	switch {
 	case dataUnlimited:
 		response.DataLeft, response.TotalData = "غير محدود", "غير محدود"
 	case dataLimit > 0:
-		response.DataLeft = formatBytes(remaining(dataLimit, download+upload))
-		response.TotalData = formatBytes(dataLimit)
+		response.DataLeft = formatBytes(remaining(dataLimit, download+upload), cfg.unitBase)
+		response.TotalData = formatBytes(dataLimit, cfg.unitBase)
 	default:
 		response.DataLeft, response.TotalData = "غير معروف", "غير معروف"
 	}
@@ -342,7 +319,6 @@ func buildResponse(user string, account accountResponse, profiles profilesRespon
 		response.TimeLeft, response.TotalTime = "غير معروف", "غير معروف"
 	}
 
-	// الصلاحية المتبقية: من البوابة إن وُجدت، وإلا ما تبقى من وقت الخطة.
 	response.RemainingValidity = response.TimeLeft
 	if isUnlimited(profile.ExpAfter) {
 		response.RemainingValidity = "غير محدود"
@@ -357,7 +333,6 @@ func buildResponse(user string, account accountResponse, profiles profilesRespon
 	return response
 }
 
-// selectProfile يعيد البروفايل المستخدم، ويشير إلى أنه منتهٍ إن كانت كلها منتهية.
 func selectProfile(profiles []profileEntry) (profileEntry, bool) {
 	var expiredEntry profileEntry
 	for _, candidate := range profiles {
@@ -378,7 +353,6 @@ func remaining(limit, used int64) int64 {
 	return limit - used
 }
 
-// حالة البروفايل: 3 تعني مستهلك في اليوزر منجر.
 func isExpired(state json.RawMessage) bool {
 	if len(state) == 0 {
 		return false
@@ -397,21 +371,38 @@ func isExpired(state json.RawMessage) bool {
 	return false
 }
 
-// ---------------------------------------------------------------------------
-// تحليل صيغة البروفايل: السعر - البيانات - الوقت، مثل 1000-1G-8h
-// ---------------------------------------------------------------------------
+var (
+	reDataToken = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(tib|tb|gib|gb|mib|mb|kib|kb|t|g|m|k)`)
+	reTimeToken = regexp.MustCompile(`(?i)(?:(\d+)w)?(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?`)
+)
 
-// parsePlan يستخرج حدود البيانات والوقت من اسم البروفايل:
-//   - الوحدة الكبيرة K/M/G/T تعني بيانات، والصغيرة w/d/h/m/s تعني وقتاً.
-//   - كلمة un/unlimited تعني غير محدود وتُسند للبيانات أولاً ثم للوقت.
-//   - الأرقام المجردة (السعر) تُتجاهل.
-func parsePlan(name string) (dataLimit int64, dataUnlimited bool, timeLimit int64, timeUnlimited bool) {
-	for _, token := range strings.FieldsFunc(name, isTokenSeparator) {
-		token = strings.TrimSpace(token)
-		if token == "" {
+func unitMultiplier(base int64, unit string) (int64, bool) {
+	u := strings.ToUpper(strings.TrimSpace(unit))
+	switch u {
+	case "K", "KB", "KIB":
+		return base, true
+	case "M", "MB", "MIB":
+		return base * base, true
+	case "G", "GB", "GIB":
+		return base * base * base, true
+	case "T", "TB", "TIB":
+		return base * base * base * base, true
+	default:
+		return 0, false
+	}
+}
+
+func parsePlan(name string, base int64) (dataLimit int64, dataUnlimited bool, timeLimit int64, timeUnlimited bool) {
+	parts := strings.FieldsFunc(name, func(r rune) bool {
+		return r == '-' || r == '_' || r == '/' || r == ' ' || r == ','
+	})
+
+	for _, token := range parts {
+		t := strings.TrimSpace(token)
+		if t == "" {
 			continue
 		}
-		if isUnlimited(token) {
+		if isUnlimited(t) {
 			if dataLimit == 0 && !dataUnlimited {
 				dataUnlimited = true
 			} else {
@@ -419,14 +410,17 @@ func parsePlan(name string) (dataLimit int64, dataUnlimited bool, timeLimit int6
 			}
 			continue
 		}
-		if size, ok := parseDataToken(token); ok {
-			if dataLimit == 0 && !dataUnlimited {
-				dataLimit = size
+		if dataLimit == 0 && !dataUnlimited {
+			if m := reDataToken.FindStringSubmatch(t); len(m) == 3 {
+				if num, err := strconv.ParseFloat(m[1], 64); err == nil && num > 0 {
+					if mult, ok := unitMultiplier(base, m[2]); ok {
+						dataLimit = int64(num * float64(mult))
+					}
+				}
 			}
-			continue
 		}
-		if span, ok := parseTimeToken(token); ok {
-			if timeLimit == 0 && !timeUnlimited {
+		if timeLimit == 0 && !timeUnlimited {
+			if span, ok := parseTimeToken(t); ok {
 				timeLimit = span
 			}
 		}
@@ -434,36 +428,30 @@ func parsePlan(name string) (dataLimit int64, dataUnlimited bool, timeLimit int6
 	return dataLimit, dataUnlimited, timeLimit, timeUnlimited
 }
 
-func isTokenSeparator(r rune) bool { return r == '-' || r == '_' || r == '/' || r == ' ' || r == ',' }
-
-// parseDataToken يقبل "1G" و"1GB" و"500M"، ويرفض الأرقام المجردة.
-// الوحدة يجب أن تكون كبيرة (K/M/G/T) كما في صيغة اليوزر منجر "1000-1G-8h".
-func parseDataToken(token string) (int64, bool) {
-	text := strings.TrimSuffix(strings.TrimSpace(token), "B")
-	if len(text) < 2 {
-		return 0, false
-	}
-	multiplier, ok := sizeUnits[text[len(text)-1:]]
-	if !ok {
-		return 0, false
-	}
-	number, err := strconv.ParseFloat(text[:len(text)-1], 64)
-	if err != nil || number <= 0 {
-		return 0, false
-	}
-	return int64(number * float64(multiplier)), true
-}
-
-// parseTimeToken يقبل "8h" و"30m" و"1d" و"08:30:00".
 func parseTimeToken(token string) (int64, bool) {
 	text := strings.TrimSpace(token)
 	if strings.Contains(text, ":") {
 		return parseClock(text)
 	}
-	if !strings.ContainsAny(text, "wdhms") || strings.ContainsAny(text, "WDHMS") {
+	m := reTimeToken.FindStringSubmatch(text)
+	if len(m) != 6 {
 		return 0, false
 	}
-	return parseSpanStrict(text)
+	var total int64
+	matched := false
+	weights := []int64{604800, 86400, 3600, 60, 1}
+	for i := 1; i <= 5; i++ {
+		if m[i] == "" {
+			continue
+		}
+		v, err := strconv.ParseInt(m[i], 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		total += v * weights[i-1]
+		matched = true
+	}
+	return total, matched
 }
 
 func parseClock(text string) (int64, bool) {
@@ -480,91 +468,36 @@ func parseClock(text string) (int64, bool) {
 	return hours*3600 + minutes*60 + seconds, true
 }
 
-// ---------------------------------------------------------------------------
-// أدوات التحويل والتنسيق
-// ---------------------------------------------------------------------------
-
-var sizeUnits = map[string]int64{"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
-
-// parseSize يحوّل "1.5G" أو "500M" أو "123456" إلى بايت.
-func parseSize(text string) int64 {
-	text = strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(text), ",", ""))
-	if text == "" {
+func parseSize(text string, base int64) int64 {
+	s := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(text), ",", ""))
+	if s == "" {
 		return 0
 	}
-	index := 0
-	for index < len(text) && (isDigit(text[index]) || text[index] == '.') {
-		index++
+	if m := reDataToken.FindStringSubmatch(s); len(m) == 3 {
+		if num, err := strconv.ParseFloat(m[1], 64); err == nil {
+			if mult, ok := unitMultiplier(base, m[2]); ok {
+				return int64(num * float64(mult))
+			}
+		}
 	}
-	if index == 0 {
-		return 0
+	if num, err := strconv.ParseFloat(s, 64); err == nil {
+		return int64(num)
 	}
-	number, err := strconv.ParseFloat(text[:index], 64)
-	if err != nil {
-		return 0
-	}
-	suffix := strings.TrimRight(text[index:], "B")
-	if suffix == "" {
-		return int64(number)
-	}
-	multiplier, ok := sizeUnits[suffix]
-	if !ok {
-		return 0
-	}
-	return int64(number * float64(multiplier))
+	return 0
 }
 
-// parseSpan يحوّل "2h30m" أو "1d" أو "08:30:00" إلى ثوانٍ.
 func parseSpan(text string) int64 {
-	text = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(text), " ", ""))
-	if text == "" {
+	s := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(text), " ", ""))
+	if s == "" {
 		return 0
 	}
-	if span, ok := parseClock(text); ok {
+	if span, ok := parseClock(s); ok {
 		return span
 	}
-	span, _ := parseSpanStrict(text)
+	span, _ := parseTimeToken(s)
 	return span
 }
 
-// parseSpanStrict يحوّل صيغة مثل "1d2h30m" إلى ثوانٍ.
-func parseSpanStrict(text string) (int64, bool) {
-	var total, number int64
-	hasNumber, matched := false, false
-	for index := 0; index < len(text); index++ {
-		char := text[index]
-		switch {
-		case isDigit(char):
-			number = number*10 + int64(char-'0')
-			hasNumber = true
-		case char == 'w' || char == 'd' || char == 'h' || char == 'm' || char == 's':
-			if !hasNumber {
-				return 0, false
-			}
-			switch char {
-			case 'w':
-				total += number * 604800
-			case 'd':
-				total += number * 86400
-			case 'h':
-				total += number * 3600
-			case 'm':
-				total += number * 60
-			case 's':
-				total += number
-			}
-			number, hasNumber, matched = 0, false, true
-		default:
-			return 0, false
-		}
-	}
-	if hasNumber || !matched {
-		return 0, false
-	}
-	return total, true
-}
-
-// parseValidity يقرأ expAfter: مدة متبقية أو تاريخ انتهاء.
 func parseValidity(text string) (int64, bool) {
 	text = strings.TrimSpace(text)
 	if text == "" || text == "..." {
@@ -583,25 +516,29 @@ func parseValidity(text string) (int64, bool) {
 		}
 	}
 	compact := strings.NewReplacer(" ", "", ",", "").Replace(strings.ToLower(text))
-	return parseSpanStrict(compact)
+	span, ok := parseTimeToken(compact)
+	return span, ok
 }
 
-func formatBytes(bytes int64) string {
+func formatBytes(bytes int64, base int64) string {
+	tb := base * base * base * base
+	gb := base * base * base
+	mb := base * base
+	kb := base
 	switch {
-	case bytes >= 1<<40:
-		return formatUnit(float64(bytes)/(1<<40), "TB")
-	case bytes >= 1<<30:
-		return formatUnit(float64(bytes)/(1<<30), "GB")
-	case bytes >= 1<<20:
-		return fmt.Sprintf("%.0f MB", float64(bytes)/(1<<20))
-	case bytes >= 1<<10:
-		return fmt.Sprintf("%.0f KB", float64(bytes)/(1<<10))
+	case bytes >= tb:
+		return formatUnit(float64(bytes)/float64(tb), "TB")
+	case bytes >= gb:
+		return formatUnit(float64(bytes)/float64(gb), "GB")
+	case bytes >= mb:
+		return fmt.Sprintf("%.0f MB", float64(bytes)/float64(mb))
+	case bytes >= kb:
+		return fmt.Sprintf("%.0f KB", float64(bytes)/float64(kb))
 	default:
 		return fmt.Sprintf("%d B", bytes)
 	}
 }
 
-// formatUnit يحذف الكسر الصفري فيظهر "1 GB" بدل "1.0 GB".
 func formatUnit(value float64, unit string) string {
 	text := strings.TrimSuffix(strconv.FormatFloat(value, 'f', 1, 64), ".0")
 	return text + " " + unit
@@ -630,7 +567,6 @@ func formatSpan(seconds int64) string {
 	return strings.Join(parts, " ")
 }
 
-// إخفاء رقم الكرت: 0018067158 تصبح 00******58
 func maskUsername(user string) string {
 	user = strings.TrimSpace(user)
 	if user == "" {
@@ -650,8 +586,6 @@ func isUnlimited(token string) bool {
 	return false
 }
 
-func isDigit(char byte) bool { return char >= '0' && char <= '9' }
-
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
 		if strings.TrimSpace(value) != "" {
@@ -668,10 +602,6 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-// ---------------------------------------------------------------------------
-// التشغيل
-// ---------------------------------------------------------------------------
-
 func main() {
 	http.HandleFunc("/api/user-status", handleStatus)
 	http.HandleFunc("/api/status", handleStatus)
@@ -679,8 +609,8 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
-	log.Printf("الخدمة على %s | بوابة اليوزر منجر: %s | تأخير الخروج: %s",
-		cfg.listenAddr, cfg.portalURL, cfg.logoutDelay)
+	log.Printf("الخدمة على %s | بوابة اليوزر منجر: %s | الأساس: %d | تأخير الخروج: %s",
+		cfg.listenAddr, cfg.portalURL, cfg.unitBase, cfg.logoutDelay)
 	if err := http.ListenAndServe(cfg.listenAddr, nil); err != nil {
 		log.Fatalf("توقفت الخدمة: %v", err)
 	}
