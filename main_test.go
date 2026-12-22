@@ -27,6 +27,7 @@ func TestMaskUsername(t *testing.T) {
 }
 
 func TestParsePlan(t *testing.T) {
+	const base int64 = 1000
 	cases := []struct {
 		name      string
 		data      int64
@@ -34,28 +35,32 @@ func TestParsePlan(t *testing.T) {
 		time      int64
 		timeUnlim bool
 	}{
-		{name: "1000-1G-8h", data: 1 << 30, time: 8 * 3600},
+		{name: "1000-1G-8h", data: base * base * base, time: 8 * 3600},
 		{name: "1000-un-8h", dataUnlim: true, time: 8 * 3600},
-		{name: "1000-1G-un", data: 1 << 30, timeUnlim: true},
-		{name: "500-500M-30m", data: 500 << 20, time: 30 * 60},
-		{name: "2G-1d", data: 2 << 30, time: 86400},
-		{name: "1000-1.5G-08:30:00", data: 1610612736, time: 30600},
+		{name: "1000-1G-un", data: base * base * base, timeUnlim: true},
+		{name: "500-500M-30m", data: 500 * base * base, time: 30 * 60},
+		{name: "2G-1d", data: 2 * base * base * base, time: 86400},
+		{name: "1000-1.5G-08:30:00", data: int64(1.5 * float64(base*base*base)), time: 30600},
+		{name: "Profilx-30G-3w2d30h2m1s", data: 30 * base * base * base, time: 3*604800 + 2*86400 + 30*3600 + 2*60 + 1},
+		{name: "Profilx-30GB-23d30h2m1s", data: 30 * base * base * base, time: 23*86400 + 30*3600 + 2*60 + 1},
+		{name: "Profilx-30GGiB-3w2d30h2m1s", data: 30 * base * base * base, time: 3*604800 + 2*86400 + 30*3600 + 2*60 + 1},
 		{name: "", data: 0, time: 0},
 	}
 	for _, tc := range cases {
-		data, dataUnlim, span, timeUnlim := parsePlan(tc.name)
+		data, dataUnlim, span, timeUnlim := parsePlan(tc.name, base)
 		if data != tc.data || dataUnlim != tc.dataUnlim || span != tc.time || timeUnlim != tc.timeUnlim {
-			t.Errorf("parsePlan(%q) = (%d,%v,%d,%v), want (%d,%v,%d,%v)",
-				tc.name, data, dataUnlim, span, timeUnlim, tc.data, tc.dataUnlim, tc.time, tc.timeUnlim)
+			t.Errorf("parsePlan(%q, %d) = (%d,%v,%d,%v), want (%d,%v,%d,%v)",
+				tc.name, base, data, dataUnlim, span, timeUnlim, tc.data, tc.dataUnlim, tc.time, tc.timeUnlim)
 		}
 	}
 }
 
 func TestParseValues(t *testing.T) {
-	if got := parseSize("1.5G"); got != 1610612736 {
+	const base int64 = 1000
+	if got := parseSize("1.5G", base); got != int64(1.5*float64(base*base*base)) {
 		t.Errorf("parseSize(1.5G) = %d", got)
 	}
-	if got := parseSize("123456"); got != 123456 {
+	if got := parseSize("123456", base); got != 123456 {
 		t.Errorf("parseSize(123456) = %d", got)
 	}
 	if got := parseSpan("2h30m"); got != 9000 {
@@ -75,7 +80,6 @@ func TestParseValues(t *testing.T) {
 	}
 }
 
-// بوابة وهمية تحاكي اليوزر منجر كما هو في RouterOS v7.
 func newFakePortal(t *testing.T, state json.RawMessage, expAfter string) (*httptest.Server, *atomic.Int64) {
 	t.Helper()
 	var logouts atomic.Int64
@@ -137,12 +141,16 @@ func writeTestJSON(w http.ResponseWriter, status int, payload any) {
 
 func startGateway(t *testing.T, portalURL string, logoutDelay time.Duration) *httptest.Server {
 	t.Helper()
+	prev := cfg
 	cfg = config{
 		portalURL:   portalURL,
 		listenAddr:  ":0",
 		logoutDelay: logoutDelay,
 		timeout:     5 * time.Second,
+		unitBase:    1000,
 	}
+	t.Cleanup(func() { cfg = prev })
+
 	front := httptest.NewServer(http.HandlerFunc(handleStatus))
 	t.Cleanup(front.Close)
 	return front
@@ -173,8 +181,8 @@ func TestStatusEndToEnd(t *testing.T) {
 	if !payload.Success || payload.MaskedUsername != "00******58" {
 		t.Errorf("payload = %+v", payload)
 	}
-	if payload.DataLeft != "874 MB" || payload.TotalData != "1 GB" {
-		t.Errorf("data = %q / %q, want 874 MB / 1 GB", payload.DataLeft, payload.TotalData)
+	if payload.DataLeft != "850 MB" || payload.TotalData != "1 GB" {
+		t.Errorf("data = %q / %q, want 850 MB / 1 GB", payload.DataLeft, payload.TotalData)
 	}
 	if payload.TimeLeft != "6h 30m" || payload.TotalTime != "8h" {
 		t.Errorf("time = %q / %q", payload.TimeLeft, payload.TotalTime)
@@ -216,7 +224,6 @@ func TestExpiredProfileAndErrors(t *testing.T) {
 		t.Errorf("البروفايل المنتهي لم يُقرأ صحيحاً: %+v", payload)
 	}
 
-	// بدون رقم كرت
 	resp, err := http.Get(front.URL + "/api/status")
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
@@ -226,7 +233,6 @@ func TestExpiredProfileAndErrors(t *testing.T) {
 		t.Errorf("missing user status = %d, want 400", resp.StatusCode)
 	}
 
-	// كلمة مرور خاطئة
 	resp, err = http.Get(front.URL + "/api/status?user=0018067158&pass=wrong")
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
@@ -236,7 +242,6 @@ func TestExpiredProfileAndErrors(t *testing.T) {
 		t.Errorf("bad credentials status = %d, want 401", resp.StatusCode)
 	}
 
-	// إرسال كلمة المرور في جسم الطلب بدل الرابط
 	resp, err = http.PostForm(front.URL+"/api/status", url.Values{"user": {"0018067158"}, "pass": {"secret"}})
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
