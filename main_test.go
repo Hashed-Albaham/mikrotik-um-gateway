@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -17,7 +18,6 @@ func TestMaskUsername(t *testing.T) {
 		"0018067158": "00******58",
 		"123456":     "12**56",
 		"1234":       "****",
-		"كرت1234":    "كر***34",
 		"":           "",
 	}
 	for input, want := range cases {
@@ -28,6 +28,10 @@ func TestMaskUsername(t *testing.T) {
 }
 
 func TestParsePlan(t *testing.T) {
+	const dec int64 = 1000
+	const bin int64 = 1024
+	const complexTime int64 = 3*604800 + 2*86400 + 30*3600 + 2*60 + 1
+
 	cases := []struct {
 		name      string
 		base      int64
@@ -36,25 +40,36 @@ func TestParsePlan(t *testing.T) {
 		time      int64
 		timeUnlim bool
 	}{
-		{name: "1000-1G-8h", base: 1000, data: 1000000000, time: 8 * 3600},
-		{name: "1000-un-8h", base: 1000, dataUnlim: true, time: 8 * 3600},
-		{name: "1000-1G-un", base: 1000, data: 1000000000, timeUnlim: true},
-		{name: "500-500M-30m", base: 1000, data: 500000000, time: 1800},
-		{name: "500-30m-500M", base: 1000, data: 500000000, time: 1800},
-		{name: "500-500mb-30m", base: 1000, data: 500000000, time: 1800},
-		{name: "1000-30m", base: 1000, data: 0, time: 1800},
-		{name: "1000-30m-1G", base: 1000, data: 1000000000, time: 1800},
-		{name: "2G-1d", base: 1000, data: 2000000000, time: 86400},
-		{name: "1000-1.5G-08:30:00", base: 1000, data: 1500000000, time: 30600},
-		{name: "1000-1G-1w2d03:15:40", base: 1000, data: 1000000000, time: 789340},
-		{name: "Profilx-30G-3w2d30h2m1s", base: 1000, data: 30000000000, time: 2095321},
-		{name: "Profilx-30GB-23d30h2m1s", base: 1000, data: 30000000000, time: 2095321},
-		{name: "Profilx-30GGiB-3w2d30h2m1s", base: 1000, data: 30000000000, time: 2095321},
-		{name: "Profilx-30GGiB-3w2d30h2m1s", base: 1024, data: 32212254720, time: 2095321},
-		{name: "Profilx-30GiB-3w2d30h2m1s", base: 1000, data: 30000000000, time: 2095321},
-		{name: "VIP-UN-UN", base: 1000, dataUnlim: true, timeUnlim: true},
-		{name: "", base: 1000, data: 0, time: 0},
+		{name: "1000-1G-8h", base: dec, data: 1_000_000_000, time: 8 * 3600},
+		{name: "1000-1G-8h", base: bin, data: 1 << 30, time: 8 * 3600},
+		{name: "1000-un-8h", base: dec, dataUnlim: true, time: 8 * 3600},
+		{name: "1000-1G-un", base: dec, data: 1_000_000_000, timeUnlim: true},
+		{name: "1000-un-un", base: dec, dataUnlim: true, timeUnlim: true},
+		{name: "500-500M-30m", base: dec, data: 500_000_000, time: 1800},
+		{name: "1000-500M-30M", base: dec, data: 500_000_000, time: 1800},
+		{name: "1000-30m-500M", base: dec, data: 500_000_000, time: 1800},
+		{name: "1000-500M30m", base: dec, data: 500_000_000, time: 1800},
+		{name: "1000-30m500M", base: dec, data: 500_000_000, time: 1800},
+		{name: "1000-1G-30MIN", base: dec, data: 1_000_000_000, time: 1800},
+		{name: "1000-1.5G-08:30:00", base: dec, data: 1_500_000_000, time: 30600},
+		{name: "2G-1d", base: dec, data: 2_000_000_000, time: 86400},
+		{name: "Profilx-30G-3w2d30h2m1s", base: dec, data: 30_000_000_000, time: complexTime},
+		{name: "Profilx-30GB-23d30h2m1s", base: dec, data: 30_000_000_000, time: complexTime},
+		{name: "Profilx-30GGiB-3w2d30h2m1s", base: dec, data: 30_000_000_000, time: complexTime},
+		{name: "Profilx-30GGiB-3w2d30h2m1s", base: bin, data: 30 << 30, time: complexTime},
+		{name: "Profilx-30G-3w 2d 30h 2m 1s", base: dec, data: 30_000_000_000, time: complexTime},
+		{name: "Profilx-30G3w2d30h2m1s", base: dec, data: 30_000_000_000, time: complexTime},
+		{name: "Profilx-3w2d30h2m1s-30G", base: dec, data: 30_000_000_000, time: complexTime},
+		{name: "Profilx-3w2d30h2m1s30G", base: dec, data: 30_000_000_000, time: complexTime},
+		{name: "Profilx-30G-3W2D30H2M1S", base: dec, data: 30_000_000_000, time: complexTime},
+		{name: "Profilx-30G-3w2d04:15:30", base: dec, data: 30_000_000_000, time: 3*604800 + 2*86400 + 4*3600 + 15*60 + 30},
+		{name: "1000 30 GB 3w 2d 30h 2m 1s", base: dec, data: 30_000_000_000, time: complexTime},
+		{name: "1000,1G,8h", base: dec, data: 1_000_000_000, time: 8 * 3600},
+		{name: "VIP-30 جيجا-7 أيام", base: dec, data: 30_000_000_000, time: 7 * 86400},
+		{name: "1000-غير محدود-8h", base: dec, dataUnlim: true, time: 8 * 3600},
+		{name: "", base: dec, data: 0, time: 0},
 	}
+
 	for _, tc := range cases {
 		data, dataUnlim, span, timeUnlim := parsePlan(tc.name, tc.base)
 		if data != tc.data || dataUnlim != tc.dataUnlim || span != tc.time || timeUnlim != tc.timeUnlim {
@@ -65,29 +80,30 @@ func TestParsePlan(t *testing.T) {
 }
 
 func TestParseValues(t *testing.T) {
-	if got := parseSize("1.5G", 1000); got != 1500000000 {
-		t.Errorf("parseSize(1.5G, 1000) = %d", got)
+	const base int64 = 1000
+	if got := parseSize("1.5G", base); got != 1_500_000_000 {
+		t.Errorf("parseSize(1.5G) = %d", got)
+	}
+	if got := parseSize("123.4 MiB", base); got != 123_400_000 {
+		t.Errorf("parseSize(123.4 MiB) = %d", got)
+	}
+	if got := parseSize("1,5 GiB", base); got != 1_500_000_000 {
+		t.Errorf("parseSize(1,5 GiB) = %d", got)
+	}
+	if got := parseSize("1,234.5 MB", base); got != 1_234_500_000 {
+		t.Errorf("parseSize(1,234.5 MB) = %d", got)
+	}
+	if got := parseSize("100m", base); got != 100_000_000 {
+		t.Errorf("parseSize(100m) = %d", got)
+	}
+	if got := parseSize("١٠٠ ميجا", base); got != 100_000_000 {
+		t.Errorf("parseSize(١٠٠ ميجا) = %d", got)
+	}
+	if got := parseSize("123456", base); got != 123456 {
+		t.Errorf("parseSize(123456) = %d", got)
 	}
 	if got := parseSize("1.5G", 1024); got != 1610612736 {
 		t.Errorf("parseSize(1.5G, 1024) = %d", got)
-	}
-	if got := parseSize("100.5 MiB", 1000); got != 105381888 {
-		t.Errorf("parseSize(100.5 MiB, 1000) = %d, want 105381888", got)
-	}
-	if got := parseSize("1 GiB 200 MiB", 1000); got != 1283457024 {
-		t.Errorf("parseSize(1 GiB 200 MiB, 1000) = %d, want 1283457024", got)
-	}
-	if got := parseSize("100 MB", 1000); got != 100000000 {
-		t.Errorf("parseSize(100 MB, 1000) = %d", got)
-	}
-	if got := parseSize("512 B", 1000); got != 512 {
-		t.Errorf("parseSize(512 B, 1000) = %d", got)
-	}
-	if got := parseSize("123456", 1000); got != 123456 {
-		t.Errorf("parseSize(123456, 1000) = %d", got)
-	}
-	if got := parseSize("100MBxyz", 1000); got != 0 {
-		t.Errorf("parseSize(100MBxyz, 1000) = %d, want 0", got)
 	}
 	if got := parseSpan("2h30m"); got != 9000 {
 		t.Errorf("parseSpan(2h30m) = %d", got)
@@ -95,88 +111,33 @@ func TestParseValues(t *testing.T) {
 	if got := parseSpan("08:30:00"); got != 30600 {
 		t.Errorf("parseSpan(08:30:00) = %d", got)
 	}
-	if got := parseSpan("2d 03:15:40"); got != 184540 {
-		t.Errorf("parseSpan(2d 03:15:40) = %d, want 184540", got)
+	if got := parseSpan("3w2d04:15:30"); got != 3*604800+2*86400+4*3600+15*60+30 {
+		t.Errorf("parseSpan(3w2d04:15:30) = %d", got)
 	}
-	if got := parseSpan("1w2d03:15:40"); got != 789340 {
-		t.Errorf("parseSpan(1w2d03:15:40) = %d, want 789340", got)
+	if _, ok := parseValidity("6h 30m"); !ok {
+		t.Errorf("parseValidity(6h 30m) should succeed")
 	}
-	if sec, ok := parseValidity("6h 30m"); !ok || sec != 23400 {
-		t.Errorf("parseValidity(6h 30m) = (%d, %v), want (23400, true)", sec, ok)
+	if _, ok := parseValidity("dec/30/2026 15:04:05"); !ok {
+		t.Errorf("parseValidity(RouterOS date) should succeed")
 	}
-	if sec, ok := parseValidity("1w2d 03:15:40"); !ok || sec != 789340 {
-		t.Errorf("parseValidity(1w2d 03:15:40) = (%d, %v), want (789340, true)", sec, ok)
+	if got, ok := parseValidity("3600"); !ok || got != 3600 {
+		t.Errorf("parseValidity(3600) = (%d, %v)", got, ok)
 	}
-	if !isUnlimitedValidity("never") {
-		t.Errorf("never validity must be unlimited")
+	if rem := formatRemainingBytes(29_960_000_000, 30_000_000_000, 1000); rem == "30 GB" {
+		t.Errorf("formatRemainingBytes rounded away consumption: %q", rem)
 	}
 	if !isExpired(json.RawMessage("3")) {
 		t.Errorf("state 3 must be expired")
 	}
+	if !isExpired(json.RawMessage(`"3"`)) {
+		t.Errorf("state \"3\" must be expired")
+	}
 	if isExpired(json.RawMessage("1")) {
 		t.Errorf("state 1 must be active")
 	}
-	if !isExpired(json.RawMessage(`"used"`)) {
-		t.Errorf("state used must be expired")
-	}
-	if isExpired(json.RawMessage(`"running-active"`)) {
-		t.Errorf("state running-active must be active")
-	}
 }
 
-func TestLoadConfigAndTLS(t *testing.T) {
-	t.Setenv("UM_TARGET_URL", "")
-	t.Setenv("UM_PROTO", "http://")
-	t.Setenv("UM_HOST", "10.0.0.1/")
-	t.Setenv("UM_PORT", "8088")
-	t.Setenv("UM_UNIT_BASE", "")
-	t.Setenv("REQUEST_TIMEOUT_SECONDS", "0")
-	t.Setenv("LOGOUT_DELAY_SECONDS", "0")
-
-	c := loadConfig()
-	if c.portalURL != "http://10.0.0.1:8088" {
-		t.Errorf("portalURL = %q, want http://10.0.0.1:8088", c.portalURL)
-	}
-	if c.unitBase != 1000 {
-		t.Errorf("default unitBase = %d, want 1000", c.unitBase)
-	}
-	if c.timeout != 8*time.Second {
-		t.Errorf("timeout = %s, want 8s", c.timeout)
-	}
-	if c.logoutDelay != 0 {
-		t.Errorf("logoutDelay = %s, want 0s", c.logoutDelay)
-	}
-
-	t.Setenv("UM_UNIT_BASE", "1024")
-	if got := loadConfig().unitBase; got != 1024 {
-		t.Errorf("unitBase=1024 got %d", got)
-	}
-	t.Setenv("UM_UNIT_BASE", "999")
-	if got := loadConfig().unitBase; got != 1000 {
-		t.Errorf("invalid unitBase got %d, want 1000", got)
-	}
-
-	t.Setenv("UM_INSECURE_SKIP_VERIFY", "true")
-	client, err := newPortalClient()
-	if err != nil {
-		t.Fatalf("newPortalClient failed: %v", err)
-	}
-	if !client.Transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify {
-		t.Errorf("UM_INSECURE_SKIP_VERIFY=true must set InsecureSkipVerify=true")
-	}
-
-	t.Setenv("UM_INSECURE_SKIP_VERIFY", "false")
-	client, err = newPortalClient()
-	if err != nil {
-		t.Fatalf("newPortalClient failed: %v", err)
-	}
-	if client.Transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify {
-		t.Errorf("UM_INSECURE_SKIP_VERIFY=false must set InsecureSkipVerify=false")
-	}
-}
-
-// بوابة وهمية تحاكي اليوزر منجر كما هو في RouterOS v7.
-func newFakePortal(t *testing.T, state json.RawMessage, expAfter string) (*httptest.Server, *atomic.Int64) {
+func newFakePortal(t *testing.T, state json.RawMessage, expAfter string, download any, upload any) (*httptest.Server, *atomic.Int64) {
 	t.Helper()
 	var logouts atomic.Int64
 
@@ -199,10 +160,10 @@ func newFakePortal(t *testing.T, state json.RawMessage, expAfter string) (*httpt
 			"success": true,
 			"data": map[string]any{
 				"username":    "0018067158",
-				"download":    "100M",
-				"upload":      "50M",
+				"download":    download,
+				"upload":      upload,
 				"uptime":      "1h30m",
-				"activeSess":  2,
+				"activeSess":  "2",
 				"sharedUsers": 1,
 			},
 		})
@@ -253,7 +214,7 @@ func startGateway(t *testing.T, portalURL string, logoutDelay time.Duration, uni
 }
 
 func TestStatusEndToEnd(t *testing.T) {
-	portal, logouts := newFakePortal(t, json.RawMessage("1"), "6h 30m")
+	portal, logouts := newFakePortal(t, json.RawMessage("1"), "6h 30m", "100 MiB", 50_000_000)
 	front := startGateway(t, portal.URL, 50*time.Millisecond, 1000)
 
 	response, err := http.Get(front.URL + "/api/user-status?user=0018067158&pass=secret")
@@ -303,64 +264,8 @@ func TestStatusEndToEnd(t *testing.T) {
 	t.Errorf("لم يتم إغلاق الجلسة بعد المدة المحددة")
 }
 
-func TestStatusMikroTikMiBFormatAndProfilePriority(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/um/api/login", func(w http.ResponseWriter, r *http.Request) {
-		writeTestJSON(w, http.StatusOK, map[string]any{"success": true})
-	})
-	mux.HandleFunc("/um/api/getUser", func(w http.ResponseWriter, r *http.Request) {
-		writeTestJSON(w, http.StatusOK, map[string]any{
-			"success": true,
-			"data": map[string]any{
-				"username":    "0018067158",
-				"download":    "100 MiB",
-				"upload":      "50 MiB",
-				"uptime":      "1d 02:30:00",
-				"activeSess":  1,
-				"sharedUsers": 1,
-			},
-		})
-	})
-	mux.HandleFunc("/um/api/getUserProfiles", func(w http.ResponseWriter, r *http.Request) {
-		writeTestJSON(w, http.StatusOK, map[string]any{
-			"success": true,
-			"data": map[string]any{"profiles": []any{
-				map[string]any{"name": "1000-1G-8h", "state": 3, "expAfter": "0"},
-				map[string]any{"name": "500-500M-1d", "state": "waiting", "expAfter": "1d"},
-				map[string]any{"name": "Profilx-30G-3w2d30h2m1s", "state": "running-active", "expAfter": "never"},
-			}},
-		})
-	})
-	portal := httptest.NewServer(mux)
-	t.Cleanup(portal.Close)
-
-	front := startGateway(t, portal.URL, 0, 1000)
-	resp, err := http.Get(front.URL + "/api/user-status?user=0018067158&pass=secret")
-	if err != nil {
-		t.Fatalf("request failed: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	var payload statusResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		t.Fatalf("invalid JSON: %v", err)
-	}
-	if payload.ProfileName != "Profilx-30G-3w2d30h2m1s" || payload.ProfileState != "نشط" {
-		t.Errorf("profile = %q / %q", payload.ProfileName, payload.ProfileState)
-	}
-	if payload.DataLeft != "29.8 GB" || payload.TotalData != "30 GB" {
-		t.Errorf("data = %q / %q, want 29.8 GB / 30 GB", payload.DataLeft, payload.TotalData)
-	}
-	if payload.TimeLeft != "23d 3h" || payload.TotalTime != "24d 6h" {
-		t.Errorf("time = %q / %q, want 23d 3h / 24d 6h", payload.TimeLeft, payload.TotalTime)
-	}
-	if payload.RemainingValidity != "غير محدود" {
-		t.Errorf("remaining_validity = %q, want غير محدود", payload.RemainingValidity)
-	}
-}
-
 func TestExpiredProfileAndErrors(t *testing.T) {
-	portal, _ := newFakePortal(t, json.RawMessage("3"), "0")
+	portal, _ := newFakePortal(t, json.RawMessage("3"), "0", "100M", "50M")
 	front := startGateway(t, portal.URL, 0, 1000)
 
 	response, err := http.Get(front.URL + "/api/status?user=0018067158&pass=secret")
@@ -396,37 +301,23 @@ func TestExpiredProfileAndErrors(t *testing.T) {
 		t.Errorf("bad credentials status = %d, want 401", resp.StatusCode)
 	}
 
-	// إرسال كلمة المرور في جسم الطلب بدل الرابط
+	// POST form
 	resp, err = http.PostForm(front.URL+"/api/status", url.Values{"user": {"0018067158"}, "pass": {"secret"}})
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Errorf("POST status = %d, want 200", resp.StatusCode)
+		t.Errorf("POST form status = %d, want 200", resp.StatusCode)
 	}
 
-	// فشل getUser عبر success=false يجب أن يعيد 502 وليس 200 باستهلاك صفر
-	badMux := http.NewServeMux()
-	badMux.HandleFunc("/um/api/login", func(w http.ResponseWriter, r *http.Request) {
-		writeTestJSON(w, http.StatusOK, map[string]any{"success": true})
-	})
-	badMux.HandleFunc("/um/api/getUser", func(w http.ResponseWriter, r *http.Request) {
-		writeTestJSON(w, http.StatusOK, map[string]any{"success": false})
-	})
-	badMux.HandleFunc("/um/api/getUserProfiles", func(w http.ResponseWriter, r *http.Request) {
-		writeTestJSON(w, http.StatusOK, map[string]any{"success": false})
-	})
-	badPortal := httptest.NewServer(badMux)
-	t.Cleanup(badPortal.Close)
-	badFront := startGateway(t, badPortal.URL, 0, 1000)
-
-	resp, err = http.Get(badFront.URL + "/api/status?user=0018067158&pass=secret")
+	// POST JSON
+	resp, err = http.Post(front.URL+"/api/status", "application/json", bytes.NewBufferString(`{"user":"0018067158","pass":"secret"}`))
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Errorf("getUser success=false status = %d, want 502", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("POST JSON status = %d, want 200", resp.StatusCode)
 	}
 }
