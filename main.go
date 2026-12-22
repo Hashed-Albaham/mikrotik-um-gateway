@@ -1,3 +1,9 @@
+// خدمة صغيرة تعمل عند الطلب فقط: تقرأ بيانات الكرت من بوابة User Manager في
+// MikroTik RouterOS v7 وتعيد الرصيد المتبقي والوقت والصلاحية بصيغة JSON.
+//
+// لا حلقات خلفية ولا ذاكرة مؤقتة: كل طلب يفتح جلسة خاصة به، يقرأ البيانات في
+// طلبين متوازيين، يحسب المتبقي، ثم يغلق الجلسة بعد مدة قصيرة قابلة للضبط.
+// كل الإعدادات تُقرأ من متغيرات البيئة: العنوان، البروتوكول، البورت، المنفذ، أساس الوحدات.
 package main
 
 import (
@@ -6,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -17,12 +24,16 @@ import (
 	"time"
 )
 
+// ---------------------------------------------------------------------------
+// الإعدادات
+// ---------------------------------------------------------------------------
+
 type config struct {
-	portalURL   string
-	listenAddr  string
-	logoutDelay time.Duration
-	timeout     time.Duration
-	unitBase    int64
+	portalURL   string        // عنوان بوابة اليوزر منجر
+	listenAddr  string        // منفذ الخدمة المحلية
+	logoutDelay time.Duration // التأخير قبل إغلاق جلسة البوابة (0 لإلغاء الإغلاق)
+	timeout     time.Duration // مهلة تسجيل الدخول والقراءة
+	unitBase    int64         // أساس حساب الوحدات غير الثنائية: 1000 (افتراضي) أو 1024
 }
 
 var cfg = loadConfig()
@@ -34,17 +45,16 @@ func env(key, fallback string) string {
 	return fallback
 }
 
-func envSeconds(key, fallback string) time.Duration {
+func envSeconds(key, fallback string, allowZero bool) time.Duration {
 	number, err := strconv.Atoi(env(key, fallback))
-	if err != nil || number < 0 {
+	if err != nil || number < 0 || (!allowZero && number == 0) {
 		number, _ = strconv.Atoi(fallback)
 	}
 	return time.Duration(number) * time.Second
 }
 
 func envUnitBase(key string, fallback int64) int64 {
-	raw := strings.TrimSpace(os.Getenv(key))
-	switch raw {
+	switch strings.TrimSpace(os.Getenv(key)) {
 	case "1000":
 		return 1000
 	case "1024":
@@ -55,17 +65,19 @@ func envUnitBase(key string, fallback int64) int64 {
 }
 
 func loadConfig() config {
+	// العنوان: إما UM_TARGET_URL كاملاً، أو UM_PROTO + UM_HOST + UM_PORT.
 	target := strings.TrimSpace(os.Getenv("UM_TARGET_URL"))
 	if target == "" {
-		target = fmt.Sprintf("%s://%s:%s",
-			strings.ToLower(env("UM_PROTO", "http")),
-			env("UM_HOST", "192.168.216.1"),
-			env("UM_PORT", "12008"))
+		proto := strings.TrimSuffix(strings.ToLower(env("UM_PROTO", "http")), "://")
+		host := strings.Trim(env("UM_HOST", "192.168.216.1"), "/")
+		port := strings.TrimSpace(env("UM_PORT", "12008"))
+		target = fmt.Sprintf("%s://%s:%s", proto, host, port)
 	}
 	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
 		target = "http://" + target
 	}
 
+	// منفذ الخدمة: LISTEN_ADDR أولاً، ثم PORT.
 	listen := env("LISTEN_ADDR", "")
 	if listen == "" {
 		listen = ":" + env("PORT", "8080")
@@ -74,10 +86,40 @@ func loadConfig() config {
 	return config{
 		portalURL:   strings.TrimRight(target, "/"),
 		listenAddr:  listen,
-		logoutDelay: envSeconds("LOGOUT_DELAY_SECONDS", "60"),
-		timeout:     envSeconds("REQUEST_TIMEOUT_SECONDS", "8"),
+		logoutDelay: envSeconds("LOGOUT_DELAY_SECONDS", "60", true),
+		timeout:     envSeconds("REQUEST_TIMEOUT_SECONDS", "8", false),
 		unitBase:    envUnitBase("UM_UNIT_BASE", 1000),
 	}
+}
+
+// ---------------------------------------------------------------------------
+// أشكال الاستجابة: ما يخرج للعميل، وما يصل من البوابة.
+// ---------------------------------------------------------------------------
+
+// flexString يقبل قيمة JSON نصية أو رقمية أو null لتجنب تعثر الفك إذا تغير نوع الحقل.
+type flexString string
+
+func (f *flexString) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*f = flexString(s)
+		return nil
+	}
+	var n json.Number
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&n); err == nil {
+		if _, err := n.Float64(); err == nil {
+			*f = flexString(n.String())
+			return nil
+		}
+	}
+	return fmt.Errorf("قيمة غير صالحة: %s", trimmed)
 }
 
 type statusResponse struct {
@@ -98,24 +140,26 @@ type statusResponse struct {
 	Error             string `json:"error,omitempty"`
 }
 
+// GET /um/api/getUser
 type accountResponse struct {
 	Success bool `json:"success"`
 	Data    struct {
-		Username       string `json:"username"`
-		Download       string `json:"download"`
-		Upload         string `json:"upload"`
-		Uptime         string `json:"uptime"`
-		ActiveSessions int    `json:"activeSess"`
-		SharedUsers    int    `json:"sharedUsers"`
+		Username       string     `json:"username"`
+		Download       flexString `json:"download"`
+		Upload         flexString `json:"upload"`
+		Uptime         flexString `json:"uptime"`
+		ActiveSessions int        `json:"activeSess"`
+		SharedUsers    int        `json:"sharedUsers"`
 	} `json:"data"`
 }
 
 type profileEntry struct {
 	Name     string          `json:"name"`
 	State    json.RawMessage `json:"state"`
-	ExpAfter string          `json:"expAfter"`
+	ExpAfter flexString      `json:"expAfter"`
 }
 
+// GET /um/api/getUserProfiles
 type profilesResponse struct {
 	Success bool `json:"success"`
 	Data    struct {
@@ -123,12 +167,24 @@ type profilesResponse struct {
 	} `json:"data"`
 }
 
+// ---------------------------------------------------------------------------
+// المعالج: دخول، قراءتان متوازيتان، حساب، ثم إغلاق مؤجل.
+// ---------------------------------------------------------------------------
+
 func handleStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	if r.Method == http.MethodPost && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	}
+	if err := r.ParseForm(); err != nil {
+		writeJSON(w, http.StatusBadRequest, statusResponse{Success: false, Error: "صيغة الطلب غير صالحة"})
 		return
 	}
 
@@ -145,14 +201,16 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := login(client, user, password); err != nil {
-		log.Printf("فشل الدخول لـ %s: %v", maskUsername(user), err)
-		writeJSON(w, http.StatusUnauthorized, statusResponse{
-			Success: false, MaskedUsername: maskUsername(user), Error: err.Error(),
+	masked := maskUsername(user)
+	if statusCode, err := login(client, user, password); err != nil {
+		log.Printf("فشل الدخول لـ %s: %v", masked, err)
+		writeJSON(w, statusCode, statusResponse{
+			Success: false, MaskedUsername: masked, Error: err.Error(),
 		})
 		return
 	}
 
+	// قراءتان متوازيتان: بيانات الكرت، والبروفايلات المرتبطة به.
 	var (
 		account    accountResponse
 		profiles   profilesResponse
@@ -166,17 +224,25 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 	}()
 	go func() {
 		defer wg.Done()
-		_ = getJSON(client, "/um/api/getUserProfiles", &profiles)
+		// فشل قراءة البروفايلات لا يُفشل الطلب: يُعاد ما توفر من بيانات.
+		if err := getJSON(client, "/um/api/getUserProfiles", &profiles); err != nil || !profiles.Success {
+			profiles.Data.Profiles = nil
+		}
 	}()
 	wg.Wait()
 
+	// إغلاق الاتصالات الخاملة فوراً حتى لا تبقى مفتوحة أثناء التأخير قبل الخروج.
 	client.CloseIdleConnections()
-	scheduleLogout(client, user)
+	scheduleLogout(client, user, portalURL("/um/api/logout"))
 
-	if accountErr != nil {
-		log.Printf("تعذر قراءة بيانات %s: %v", maskUsername(user), accountErr)
+	if accountErr != nil || !account.Success {
+		if accountErr != nil {
+			log.Printf("تعذر قراءة بيانات %s: %v", masked, accountErr)
+		} else {
+			log.Printf("البوابة رفضت قراءة بيانات %s (success=false)", masked)
+		}
 		writeJSON(w, http.StatusBadGateway, statusResponse{
-			Success: false, MaskedUsername: maskUsername(user), Error: "تعذر قراءة البيانات من اليوزر منجر",
+			Success: false, MaskedUsername: masked, Error: "تعذر قراءة البيانات من اليوزر منجر",
 		})
 		return
 	}
@@ -187,9 +253,6 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func firstValue(r *http.Request, keys ...string) string {
-	if err := r.ParseForm(); err != nil {
-		return ""
-	}
 	for _, key := range keys {
 		if value := strings.TrimSpace(r.Form.Get(key)); value != "" {
 			return value
@@ -198,12 +261,17 @@ func firstValue(r *http.Request, keys ...string) string {
 	return ""
 }
 
+// ---------------------------------------------------------------------------
+// التعامل مع البوابة
+// ---------------------------------------------------------------------------
+
 func newPortalClient() (*http.Client, error) {
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return nil, err
 	}
-	verify := !strings.EqualFold(env("UM_INSECURE_SKIP_VERIFY", "true"), "false")
+	// بوابة الراوتر عادةً بشهادة موقعة ذاتياً؛ UM_INSECURE_SKIP_VERIFY=false لإلزام التحقق.
+	skipVerify := !strings.EqualFold(env("UM_INSECURE_SKIP_VERIFY", "true"), "false")
 	return &http.Client{
 		Jar:     jar,
 		Timeout: cfg.timeout,
@@ -211,34 +279,38 @@ func newPortalClient() (*http.Client, error) {
 			MaxIdleConns:        2,
 			MaxIdleConnsPerHost: 2,
 			DisableCompression:  true,
-			TLSClientConfig:     &tls.Config{InsecureSkipVerify: !verify}, //nolint:gosec
+			TLSClientConfig:     &tls.Config{InsecureSkipVerify: skipVerify}, //nolint:gosec
 		},
 	}, nil
 }
 
 func portalURL(path string) string { return cfg.portalURL + path }
 
-func login(client *http.Client, user, password string) error {
+// تسجيل الدخول يُرسل بصيغة نموذج كما تتوقع البوابة.
+func login(client *http.Client, user, password string) (int, error) {
 	form := url.Values{"username": {user}, "password": {password}}
 	response, err := client.PostForm(portalURL("/um/api/login"), form)
 	if err != nil {
-		return fmt.Errorf("تعذر الوصول إلى البوابة")
+		return http.StatusBadGateway, fmt.Errorf("تعذر الوصول إلى البوابة")
 	}
 	defer func() { _ = response.Body.Close() }()
 
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("بيانات الدخول غير صحيحة")
+		return http.StatusUnauthorized, fmt.Errorf("بيانات الدخول غير صحيحة")
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return http.StatusBadGateway, fmt.Errorf("البوابة أعادت الرمز %d", response.StatusCode)
 	}
 	var result struct {
 		Success bool `json:"success"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
-		return fmt.Errorf("رد غير مفهوم من البوابة")
+		return http.StatusBadGateway, fmt.Errorf("رد غير مفهوم من البوابة")
 	}
 	if !result.Success {
-		return fmt.Errorf("بيانات الدخول غير صحيحة")
+		return http.StatusUnauthorized, fmt.Errorf("بيانات الدخول غير صحيحة")
 	}
-	return nil
+	return 0, nil
 }
 
 func getJSON(client *http.Client, path string, target any) error {
@@ -253,13 +325,15 @@ func getJSON(client *http.Client, path string, target any) error {
 	return json.NewDecoder(response.Body).Decode(target)
 }
 
-func scheduleLogout(client *http.Client, user string) {
-	if cfg.logoutDelay <= 0 {
+// إغلاق الجلسة بعد مدة قصيرة، بمؤقت واحد فقط لكل طلب وبعنوان ملتقط محلياً لتفادي سباق البيانات.
+func scheduleLogout(client *http.Client, user, logoutURL string) {
+	delay := cfg.logoutDelay
+	if delay <= 0 {
 		return
 	}
-	time.AfterFunc(cfg.logoutDelay, func() {
+	time.AfterFunc(delay, func() {
 		body := strings.NewReader(url.Values{"username": {user}}.Encode())
-		request, err := http.NewRequest(http.MethodPost, portalURL("/um/api/logout"), body)
+		request, err := http.NewRequest(http.MethodPost, logoutURL, body)
 		if err == nil {
 			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -272,22 +346,32 @@ func scheduleLogout(client *http.Client, user string) {
 	})
 }
 
+// ---------------------------------------------------------------------------
+// الحساب
+// ---------------------------------------------------------------------------
+
 func buildResponse(user string, account accountResponse, profiles profilesResponse) statusResponse {
-	download := parseSize(account.Data.Download, cfg.unitBase)
-	upload := parseSize(account.Data.Upload, cfg.unitBase)
-	uptime := parseSpan(account.Data.Uptime)
+	base := normalizeBase(cfg.unitBase)
+	rawDownload := string(account.Data.Download)
+	rawUpload := string(account.Data.Upload)
+	rawUptime := string(account.Data.Uptime)
+
+	download := parseSize(rawDownload, base)
+	upload := parseSize(rawUpload, base)
+	uptime := parseSpan(rawUptime)
 
 	response := statusResponse{
 		Success:        true,
 		MaskedUsername: maskUsername(firstNonEmpty(account.Data.Username, user)),
 		ProfileState:   "غير معروف",
-		UsedDownload:   account.Data.Download,
-		UsedUpload:     account.Data.Upload,
-		UsedUptime:     account.Data.Uptime,
+		UsedDownload:   rawDownload,
+		UsedUpload:     rawUpload,
+		UsedUptime:     rawUptime,
 		ActiveSessions: account.Data.ActiveSessions,
 		SharedUsers:    account.Data.SharedUsers,
 	}
 
+	// يُفضَّل البروفايل النشط فعلياً ثم المنتظر، ثم المنتهي إذا كانت كلها منتهية.
 	profile, expired := selectProfile(profiles.Data.Profiles)
 	response.ProfileName = profile.Name
 	switch {
@@ -297,14 +381,15 @@ func buildResponse(user string, account accountResponse, profiles profilesRespon
 		response.ProfileState = "نشط"
 	}
 
-	dataLimit, dataUnlimited, timeLimit, timeUnlimited := parsePlan(profile.Name, cfg.unitBase)
+	dataLimit, dataUnlimited, timeLimit, timeUnlimited := parsePlan(profile.Name, base)
 
 	switch {
 	case dataUnlimited:
 		response.DataLeft, response.TotalData = "غير محدود", "غير محدود"
 	case dataLimit > 0:
-		response.DataLeft = formatBytes(remaining(dataLimit, download+upload), cfg.unitBase)
-		response.TotalData = formatBytes(dataLimit, cfg.unitBase)
+		used := safeAdd(download, upload)
+		response.DataLeft = formatBytes(remaining(dataLimit, used), base)
+		response.TotalData = formatBytes(dataLimit, base)
 	default:
 		response.DataLeft, response.TotalData = "غير معروف", "غير معروف"
 	}
@@ -319,10 +404,12 @@ func buildResponse(user string, account accountResponse, profiles profilesRespon
 		response.TimeLeft, response.TotalTime = "غير معروف", "غير معروف"
 	}
 
+	// الصلاحية المتبقية: من البوابة إن وُجدت، وإلا ما تبقى من وقت الخطة.
+	expAfter := string(profile.ExpAfter)
 	response.RemainingValidity = response.TimeLeft
-	if isUnlimited(profile.ExpAfter) {
+	if isUnlimitedValidity(expAfter) {
 		response.RemainingValidity = "غير محدود"
-	} else if seconds, ok := parseValidity(profile.ExpAfter); ok {
+	} else if seconds, ok := parseValidity(expAfter); ok {
 		response.RemainingValidity = formatSpan(seconds)
 	}
 
@@ -334,25 +421,58 @@ func buildResponse(user string, account accountResponse, profiles profilesRespon
 }
 
 func selectProfile(profiles []profileEntry) (profileEntry, bool) {
-	var expiredEntry profileEntry
+	var (
+		activeEntry  profileEntry
+		waitingEntry profileEntry
+		expiredEntry profileEntry
+		hasActive    bool
+		hasWaiting   bool
+		hasExpired   bool
+	)
 	for _, candidate := range profiles {
-		if !isExpired(candidate.State) {
-			return candidate, false
+		if isExpired(candidate.State) {
+			if !hasExpired {
+				expiredEntry, hasExpired = candidate, true
+			}
+			continue
 		}
-		if expiredEntry.Name == "" {
-			expiredEntry = candidate
+		if isRunningActive(candidate.State) {
+			if !hasActive {
+				activeEntry, hasActive = candidate, true
+			}
+			continue
+		}
+		if !hasWaiting {
+			waitingEntry, hasWaiting = candidate, true
 		}
 	}
-	return expiredEntry, expiredEntry.Name != ""
-}
-
-func remaining(limit, used int64) int64 {
-	if used > limit {
-		return 0
+	switch {
+	case hasActive:
+		return activeEntry, false
+	case hasWaiting:
+		return waitingEntry, false
+	case hasExpired:
+		return expiredEntry, true
+	default:
+		return profileEntry{}, false
 	}
-	return limit - used
 }
 
+func isRunningActive(state json.RawMessage) bool {
+	if len(state) == 0 {
+		return false
+	}
+	var text string
+	if err := json.Unmarshal(state, &text); err == nil {
+		switch strings.ToLower(strings.TrimSpace(text)) {
+		case "running-active", "running", "active":
+			return true
+		}
+	}
+	return false
+}
+
+// حالة البروفايل: 3 أو used/expired/stopped/disabled تعني مستهلك/منتهي في اليوزر منجر.
 func isExpired(state json.RawMessage) bool {
 	if len(state) == 0 {
 		return false
@@ -371,28 +491,78 @@ func isExpired(state json.RawMessage) bool {
 	return false
 }
 
+func remaining(limit, used int64) int64 {
+	if used < 0 {
+		used = 0
+	}
+	if used >= limit {
+		return 0
+	}
+	return limit - used
+}
+
+func safeAdd(a, b int64) int64 {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func normalizeBase(base int64) int64 {
+	if base == 1024 {
+		return 1024
+	}
+	return 1000
+}
+
+// ---------------------------------------------------------------------------
+// تحليل صيغة البروفايل: مثل 1000-1G-8h أو Profilx-30GGiB-3w2d30h2m1s
+// ---------------------------------------------------------------------------
+
 var (
-	reDataToken = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(tib|tb|gib|gb|mib|mb|kib|kb|t|g|m|k)`)
-	reTimeToken = regexp.MustCompile(`(?i)(?:(\d+)w)?(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?`)
+	// يرفض حرف m الصغير المفرد حتى لا تتحول 30m إلى 30 MB، ويقبل M/K/G/T وKB/MB/GB/TB وKiB/MiB/GiB/TiB وGGiB...
+	reDataTokenPlan = regexp.MustCompile(`^(\d+(?:\.\d+)?)\s*(T|G|M|K|t|g|k|(?:[Tt][Tt]?|[Gg][Gg]?|[Mm][Mm]?|[Kk][Kk]?)(?:[iI][bB]|[bB]))$`)
+	reSizePart      = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(ttib|ggib|mmib|kkib|tib|gib|mib|kib|ttb|ggb|mmb|kkb|tb|gb|mb|kb|t|g|m|k|bytes|byte|b)`)
+	reClockSuffix   = regexp.MustCompile(`(\d+:\d{1,2}:\d{1,2})$`)
 )
 
 func unitMultiplier(base int64, unit string) (int64, bool) {
-	u := strings.ToUpper(strings.TrimSpace(unit))
-	switch u {
-	case "K", "KB", "KIB":
-		return base, true
-	case "M", "MB", "MIB":
-		return base * base, true
-	case "G", "GB", "GIB":
-		return base * base * base, true
-	case "T", "TB", "TIB":
-		return base * base * base * base, true
+	b := normalizeBase(base)
+	switch strings.ToUpper(strings.TrimSpace(unit)) {
+	case "K", "KB", "KKB", "KIB", "KKIB":
+		return b, true
+	case "M", "MB", "MMB", "MIB", "MMIB":
+		return b * b, true
+	case "G", "GB", "GGB", "GIB", "GGIB":
+		return b * b * b, true
+	case "T", "TB", "TTB", "TIB", "TTIB":
+		return b * b * b * b, true
 	default:
 		return 0, false
 	}
 }
 
+func scaleFloat(num float64, mult int64) (int64, bool) {
+	if num < 0 || math.IsNaN(num) || math.IsInf(num, 0) || mult <= 0 {
+		return 0, false
+	}
+	val := num * float64(mult)
+	if math.IsNaN(val) || math.IsInf(val, 0) || val >= float64(math.MaxInt64) {
+		return 0, false
+	}
+	return int64(math.Round(val)), true
+}
+
+// parsePlan يستخرج حدود البيانات والوقت من اسم البروفايل باستخدام أساس base (1000 أو 1024).
+// بعد مطابقة كل نوع يُنفَّذ continue لمنع تداخل 500M مع 500m.
 func parsePlan(name string, base int64) (dataLimit int64, dataUnlimited bool, timeLimit int64, timeUnlimited bool) {
+	b := normalizeBase(base)
 	parts := strings.FieldsFunc(name, func(r rune) bool {
 		return r == '-' || r == '_' || r == '/' || r == ' ' || r == ','
 	})
@@ -405,53 +575,69 @@ func parsePlan(name string, base int64) (dataLimit int64, dataUnlimited bool, ti
 		if isUnlimited(t) {
 			if dataLimit == 0 && !dataUnlimited {
 				dataUnlimited = true
-			} else {
+			} else if timeLimit == 0 && !timeUnlimited {
 				timeUnlimited = true
 			}
 			continue
 		}
-		if dataLimit == 0 && !dataUnlimited {
-			if m := reDataToken.FindStringSubmatch(t); len(m) == 3 {
-				if num, err := strconv.ParseFloat(m[1], 64); err == nil && num > 0 {
-					if mult, ok := unitMultiplier(base, m[2]); ok {
-						dataLimit = int64(num * float64(mult))
-					}
-				}
+		if size, ok := parseDataToken(t, b); ok {
+			if dataLimit == 0 && !dataUnlimited {
+				dataLimit = size
 			}
+			continue
 		}
-		if timeLimit == 0 && !timeUnlimited {
-			if span, ok := parseTimeToken(t); ok {
+		if span, ok := parseTimeToken(t); ok {
+			if timeLimit == 0 && !timeUnlimited {
 				timeLimit = span
 			}
+			continue
 		}
 	}
 	return dataLimit, dataUnlimited, timeLimit, timeUnlimited
 }
 
-func parseTimeToken(token string) (int64, bool) {
-	text := strings.TrimSpace(token)
-	if strings.Contains(text, ":") {
-		return parseClock(text)
-	}
-	m := reTimeToken.FindStringSubmatch(text)
-	if len(m) != 6 {
+func parseDataToken(token string, base int64) (int64, bool) {
+	m := reDataTokenPlan.FindStringSubmatch(strings.TrimSpace(token))
+	if len(m) != 3 {
 		return 0, false
 	}
-	var total int64
-	matched := false
-	weights := []int64{604800, 86400, 3600, 60, 1}
-	for i := 1; i <= 5; i++ {
-		if m[i] == "" {
-			continue
-		}
-		v, err := strconv.ParseInt(m[i], 10, 64)
-		if err != nil {
+	num, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || num <= 0 {
+		return 0, false
+	}
+	mult, ok := unitMultiplier(base, m[2])
+	if !ok {
+		return 0, false
+	}
+	return scaleFloat(num, mult)
+}
+
+// parseTimeToken يقبل "8h" و"30m" و"3w2d30h2m1s" و"08:30:00" و"1w2d03:15:40" (أحرف صغيرة فقط للوحدات).
+func parseTimeToken(token string) (int64, bool) {
+	text := strings.TrimSpace(token)
+	if text == "" {
+		return 0, false
+	}
+	if strings.Contains(text, ":") {
+		loc := reClockSuffix.FindStringIndex(text)
+		if loc == nil {
 			return 0, false
 		}
-		total += v * weights[i-1]
-		matched = true
+		clockSec, ok := parseClock(text[loc[0]:loc[1]])
+		if !ok {
+			return 0, false
+		}
+		prefix := strings.ReplaceAll(strings.TrimSpace(text[:loc[0]]), " ", "")
+		if prefix == "" {
+			return clockSec, true
+		}
+		prefixSec, ok := parseSpanUnits(prefix)
+		if !ok || prefixSec > math.MaxInt64-clockSec {
+			return 0, false
+		}
+		return prefixSec + clockSec, true
 	}
-	return total, matched
+	return parseSpanUnits(text)
 }
 
 func parseClock(text string) (int64, bool) {
@@ -462,42 +648,149 @@ func parseClock(text string) (int64, bool) {
 	hours, err1 := strconv.ParseInt(parts[0], 10, 64)
 	minutes, err2 := strconv.ParseInt(parts[1], 10, 64)
 	seconds, err3 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
+	if err1 != nil || err2 != nil || err3 != nil || hours < 0 || minutes < 0 || seconds < 0 {
 		return 0, false
 	}
-	return hours*3600 + minutes*60 + seconds, true
+	if hours > math.MaxInt64/3600 {
+		return 0, false
+	}
+	total := hours * 3600
+	if minutes > (math.MaxInt64-total)/60 {
+		return 0, false
+	}
+	total += minutes * 60
+	if seconds > math.MaxInt64-total {
+		return 0, false
+	}
+	return total + seconds, true
 }
 
+func parseSpanUnits(text string) (int64, bool) {
+	if text == "" {
+		return 0, false
+	}
+	var total, number int64
+	hasNumber, matched := false, false
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		switch {
+		case isDigit(c):
+			d := int64(c - '0')
+			if number > (math.MaxInt64-d)/10 {
+				return 0, false
+			}
+			number = number*10 + d
+			hasNumber = true
+		case c == 'w' || c == 'd' || c == 'h' || c == 'm' || c == 's':
+			if !hasNumber {
+				return 0, false
+			}
+			var weight int64
+			switch c {
+			case 'w':
+				weight = 604800
+			case 'd':
+				weight = 86400
+			case 'h':
+				weight = 3600
+			case 'm':
+				weight = 60
+			case 's':
+				weight = 1
+			}
+			if number > math.MaxInt64/weight {
+				return 0, false
+			}
+			add := number * weight
+			if total > math.MaxInt64-add {
+				return 0, false
+			}
+			total += add
+			number, hasNumber, matched = 0, false, true
+		default:
+			return 0, false
+		}
+	}
+	if hasNumber || !matched {
+		return 0, false
+	}
+	return total, true
+}
+
+// ---------------------------------------------------------------------------
+// أدوات التحويل والتنسيق
+// ---------------------------------------------------------------------------
+
+// parseSize يحوّل قيم الاستهلاك القادمة من الراوتر إلى بايت.
+// وحدات IEC الصريحة (KiB/MiB/GiB/TiB) تُحسب دائماً بأساس 1024 كما يخرجها RouterOS v7،
+// بينما K/M/G/T وKB/MB/GB/TB تُحسب بأساس base (UM_UNIT_BASE).
 func parseSize(text string, base int64) int64 {
-	s := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(text), ",", ""))
+	s := strings.ReplaceAll(strings.TrimSpace(text), ",", "")
 	if s == "" {
 		return 0
 	}
-	if m := reDataToken.FindStringSubmatch(s); len(m) == 3 {
-		if num, err := strconv.ParseFloat(m[1], 64); err == nil {
-			if mult, ok := unitMultiplier(base, m[2]); ok {
-				return int64(num * float64(mult))
+	if num, err := strconv.ParseFloat(s, 64); err == nil {
+		if val, ok := scaleFloat(num, 1); ok {
+			return val
+		}
+		return 0
+	}
+
+	b := normalizeBase(base)
+	matches := reSizePart.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return 0
+	}
+
+	var total int64
+	lastEnd := 0
+	for _, idx := range matches {
+		if strings.TrimSpace(s[lastEnd:idx[0]]) != "" {
+			return 0
+		}
+		num, err := strconv.ParseFloat(s[idx[2]:idx[3]], 64)
+		if err != nil {
+			return 0
+		}
+		unit := strings.ToUpper(s[idx[4]:idx[5]])
+		var mult int64
+		if unit == "B" || unit == "BYTE" || unit == "BYTES" {
+			mult = 1
+		} else {
+			effectiveBase := b
+			if strings.HasSuffix(unit, "IB") {
+				effectiveBase = 1024
+			}
+			var ok bool
+			mult, ok = unitMultiplier(effectiveBase, unit)
+			if !ok {
+				return 0
 			}
 		}
+		add, ok := scaleFloat(num, mult)
+		if !ok || total > math.MaxInt64-add {
+			return 0
+		}
+		total += add
+		lastEnd = idx[1]
 	}
-	if num, err := strconv.ParseFloat(s, 64); err == nil {
-		return int64(num)
+	if strings.TrimSpace(s[lastEnd:]) != "" {
+		return 0
 	}
-	return 0
+	return total
 }
 
+// parseSpan يحوّل "2h30m" أو "1d" أو "08:30:00" أو "1w2d 03:15:40" إلى ثوانٍ.
 func parseSpan(text string) int64 {
 	s := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(text), " ", ""))
 	if s == "" {
 		return 0
 	}
-	if span, ok := parseClock(s); ok {
-		return span
-	}
 	span, _ := parseTimeToken(s)
 	return span
 }
 
+// parseValidity يقرأ expAfter: مدة متبقية أو تاريخ انتهاء (بما في ذلك صيغة RouterOS).
 func parseValidity(text string) (int64, bool) {
 	text = strings.TrimSpace(text)
 	if text == "" || text == "..." {
@@ -506,8 +799,20 @@ func parseValidity(text string) (int64, bool) {
 	if text == "-" || text == "0" {
 		return 0, true
 	}
-	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
-		if end, err := time.ParseInLocation(layout, text, time.Local); err == nil {
+
+	candidate := text
+	if len(candidate) >= 4 && candidate[3] == '/' && candidate[0] >= 'a' && candidate[0] <= 'z' {
+		candidate = strings.ToUpper(candidate[:1]) + candidate[1:]
+	}
+	layouts := []string{
+		time.RFC3339,
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05",
+		"Jan/02/2006 15:04:05",
+		"Jan/2/2006 15:04:05",
+	}
+	for _, layout := range layouts {
+		if end, err := time.ParseInLocation(layout, candidate, time.Local); err == nil {
 			seconds := int64(time.Until(end).Seconds())
 			if seconds < 0 {
 				seconds = 0
@@ -515,16 +820,20 @@ func parseValidity(text string) (int64, bool) {
 			return seconds, true
 		}
 	}
+
 	compact := strings.NewReplacer(" ", "", ",", "").Replace(strings.ToLower(text))
-	span, ok := parseTimeToken(compact)
-	return span, ok
+	return parseTimeToken(compact)
 }
 
 func formatBytes(bytes int64, base int64) string {
-	tb := base * base * base * base
-	gb := base * base * base
-	mb := base * base
-	kb := base
+	if bytes < 0 {
+		bytes = 0
+	}
+	b := normalizeBase(base)
+	tb := b * b * b * b
+	gb := b * b * b
+	mb := b * b
+	kb := b
 	switch {
 	case bytes >= tb:
 		return formatUnit(float64(bytes)/float64(tb), "TB")
@@ -567,15 +876,16 @@ func formatSpan(seconds int64) string {
 	return strings.Join(parts, " ")
 }
 
+// إخفاء رقم الكرت بأمان مع UTF-8: 0018067158 تصبح 00******58
 func maskUsername(user string) string {
-	user = strings.TrimSpace(user)
-	if user == "" {
+	runes := []rune(strings.TrimSpace(user))
+	if len(runes) == 0 {
 		return ""
 	}
-	if len(user) <= 4 {
-		return strings.Repeat("*", len(user))
+	if len(runes) <= 4 {
+		return strings.Repeat("*", len(runes))
 	}
-	return user[:2] + strings.Repeat("*", len(user)-4) + user[len(user)-2:]
+	return string(runes[:2]) + strings.Repeat("*", len(runes)-4) + string(runes[len(runes)-2:])
 }
 
 func isUnlimited(token string) bool {
@@ -585,6 +895,12 @@ func isUnlimited(token string) bool {
 	}
 	return false
 }
+
+func isUnlimitedValidity(token string) bool {
+	return isUnlimited(token) || strings.EqualFold(strings.TrimSpace(token), "never")
+}
+
+func isDigit(char byte) bool { return char >= '0' && char <= '9' }
 
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
@@ -602,16 +918,27 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+// ---------------------------------------------------------------------------
+// التشغيل
+// ---------------------------------------------------------------------------
+
 func main() {
-	http.HandleFunc("/api/user-status", handleStatus)
-	http.HandleFunc("/api/status", handleStatus)
-	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/user-status", handleStatus)
+	mux.HandleFunc("/api/status", handleStatus)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
+	server := &http.Server{
+		Addr:              cfg.listenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
 	log.Printf("الخدمة على %s | بوابة اليوزر منجر: %s | الأساس: %d | تأخير الخروج: %s",
 		cfg.listenAddr, cfg.portalURL, cfg.unitBase, cfg.logoutDelay)
-	if err := http.ListenAndServe(cfg.listenAddr, nil); err != nil {
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatalf("توقفت الخدمة: %v", err)
 	}
 }
